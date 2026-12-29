@@ -1,0 +1,18 @@
+[project]
+name = "music-notes"
+version = "0.1.0"
+description = "サブスクの曲を、mp3 のタグのように管理する Linux 用アプリ"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.12"
+dependencies = ["flask>=3.1"]
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

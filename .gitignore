@@ -1,0 +1,13 @@
+# 公開しない手元の資料は、すべてこの中に置く
+/private/
+
+# 自動で作られるもの
+.venv/
+__pycache__/
+.pytest_cache/
+
+# 設定や音楽データが紛れ込んだときの備え
+.claude/
+.env
+*.db
+*.part
