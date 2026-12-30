@@ -88,14 +88,18 @@ async function playLink(event, kind, { id, link }) {
   if (!played) location.href = appLink(link);
 }
 
+function coverButton(album) {
+  return h("button", { type: "button", className: album.link ? "plain play" : "plain", ariaLabel: `${album.title} を${album.link ? "再生" : "開く"}`,
+    title: album.link ? `${album.title} — Spotify で最初から再生` : `${album.title} — アルバムの URL がないので、編集画面を開きます`,
+    onclick: (event) => album.link ? playLink(event, "albums", album) : openAlbum(album.id) }, art(album));
+}
+
 function line(track) {
   const album = track.album, link = track.link || album.link;
   const cell = (name, ...inside) => h("td", { className: name }, ...inside);
   return h("tr", canMove() ? dragProps(track) : {},
     picking && cell("pick", h("input", { type: "checkbox", checked: picked.has(track.id), ariaLabel: `${track.title} を選ぶ`, onclick: (event) => pick(track.id, event) })),
-    cell("cover", h("button", { type: "button", className: album.link ? "plain play" : "plain", ariaLabel: `${album.title} を${album.link ? "再生" : "開く"}`,
-      title: album.link ? `${album.title} — Spotify で最初から再生` : `${album.title} — アルバムの URL がないので、編集画面を開きます`,
-      onclick: (event) => album.link ? playLink(event, "albums", album) : openAlbum(album.id) }, art(album))),
+    cell("cover", coverButton(album)),
     cell("title", link ? h("a", { href: appLink(link), draggable: false, textContent: track.title, onclick: (event) => track.link && playLink(event, "tracks", track),
       title: track.link ? `${track.title} — Spotify で再生` : `${track.title} — 曲の URL がないので、アルバムを開きます` }) : track.title),
     cell("artist", track.shownArtist),
@@ -113,9 +117,93 @@ const inList = (list) => {
   return list.tracks.map((id) => byId.get(id)).filter(Boolean);
 };
 
+// 絞り込み。空の条件は「すべて」。only は1枚のアルバムだけを見るときの番号
+const NO_FILTER = { rating: "", decade: "", genre: "", only: 0 };
+let filter = { ...NO_FILTER }, filtering = false;
+const genresOf = (track) => track.genre.split(/[,;、；]/).map((name) => name.trim()).filter(Boolean);
+const TESTS = {
+  rating: (track, want) => want === "none" ? !track.rating : track.rating >= Number(want),
+  decade: (track, want) => want === "none" ? !track.year : Math.floor(track.year / 10) * 10 === Number(want),
+  genre: (track, want) => want === "none" ? !genresOf(track).length : genresOf(track).some((name) => fold(name) === want),
+  only: (track, want) => track.album_id === want };
+const filtered = () => Object.values(filter).some(Boolean);
+const passes = (track) => Object.entries(filter).every(([name, want]) => !want || TESTS[name](track, want));
+const narrowed = () => searchWords().length > 0 || filtered();
+const base = () => current() ? inList(current()) : tracks;
+
+function filterBox(name, label, options) {
+  // 選んだ条件に合う曲がなくなっても、選択が勝手に外れないようにする
+  if (filter[name] && !options.some(([value]) => value === filter[name])) options.push([filter[name], filter[name]]);
+  const box = h("select", { "data-filter": name, onchange: () => { filter[name] = box.value; draw(); $("filters").querySelector(`[data-filter=${name}]`)?.focus(); } },
+    h("option", { value: "" }, "すべて"), options.map(([value, text]) => h("option", { value }, text)));
+  box.value = filter[name];
+  return h("label", {}, label, box);
+}
+
+function counted(some, keys) {
+  const counts = new Map();
+  for (const track of some) for (const [key, text] of keys(track)) counts.set(key, { text, count: (counts.get(key)?.count || 0) + 1 });
+  return [...counts].map(([key, { text, count }]) => [key, `${text}（${count}）`]);
+}
+
+function drawFilters() {
+  const some = base(), on = filtered();
+  filterButton.hidden = !tracks.length;
+  filterButton.ariaExpanded = String(filtering);
+  filterButton.classList.toggle("primary", on);
+  $("filters").hidden = !filtering && !on;
+  if ($("filters").hidden) return;
+  const none = (test) => some.some(test) ? [["none", `なし（${some.filter(test).length}）`]] : [];
+  $("filters").replaceChildren(...[
+    filterBox("rating", "評価", [...[5, 4, 3, 2, 1].map((n) => [String(n), n === 5 ? "★5" : `★${n} 以上`]), ...none((t) => !t.rating)]),
+    filterBox("decade", "年代", [...counted(some, (t) => t.year ? [[String(Math.floor(t.year / 10) * 10), `${Math.floor(t.year / 10) * 10}年代`]] : [])
+      .sort(([a], [b]) => a - b), ...none((t) => !t.year)]),
+    filterBox("genre", "ジャンル", [...counted(some, (t) => [...new Map(genresOf(t).map((name) => [fold(name), name]))]).sort(([a], [b]) => collator.compare(a, b)),
+      ...none((t) => !genresOf(t).length)]),
+    filter.only > 0 && h("span", {}, `アルバム：${albums.get(filter.only)?.title ?? ""}`),
+    h("button", { type: "button", textContent: on ? "絞り込みを解除" : "閉じる", onclick: () => { filter = { ...NO_FILTER }; filtering = false; draw(); filterButton.focus(); } })].filter(Boolean));
+}
+
+// ジャケットの一覧。プレイリストと、曲を選ぶ間は、いつも表にする
+const SHELF_SORTS = { "": ["追加した順"], title: ["アルバム名順", (a) => a.title], artist: ["アーティスト順", (a) => a.artist], year: ["年の順", (a) => a.year] };
+let shelfOn = localStorage.getItem("shelf") === "1", shelfSort = localStorage.getItem("shelfSort") || "";
+if (!(shelfSort in SHELF_SORTS)) shelfSort = "";
+const onShelf = () => shelfOn && !view && !picking && !filter.only;
+
+function card(album) {
+  return h("article", { className: "card" }, coverButton(album),
+    h("button", { type: "button", className: "plain name", textContent: album.title, title: `${album.title} — 編集画面を開く`, onclick: () => openAlbum(album.id) }),
+    h("span", { className: "soft", title: album.artist }, album.artist),
+    h("span", { className: "soft" }, album.year ? `${album.year}・` : "", h("button", { type: "button", className: "plain songs", textContent: `${album.count} 曲を見る`,
+      ariaLabel: `${album.title} の ${album.count} 曲を表で見る`, onclick: () => { filter.only = album.id; draw(); $("songs").closest("main").scrollTop = 0; } })));
+}
+
+function drawShelf() {
+  const on = onShelf();
+  shelfButton.hidden = !tracks.length || view > 0 || picking;
+  shelfButton.textContent = on ? "表で見る" : "ジャケットで見る";
+  shelfOrder.hidden = !on;
+  shelf.hidden = !on || !shown.length;
+  if (!on) return shelf.replaceChildren();
+  const found = new Set(shown.map((track) => track.album_id)), years = new Map(), counts = new Map();
+  for (const track of tracks) {
+    counts.set(track.album_id, (counts.get(track.album_id) || 0) + 1);
+    if (track.year) years.set(track.album_id, Math.max(years.get(track.album_id) || 0, track.year));
+  }
+  const cards = [...albums.values()].filter((album) => found.has(album.id)).map((album) => ({ ...album, year: years.get(album.id), count: counts.get(album.id) }));
+  const value = SHELF_SORTS[shelfSort][1];
+  if (value) cards.sort((a, b) => {
+    const x = value(a) || "", y = value(b) || "";
+    if (!x || !y) return !x - !y;
+    return (typeof x === "number" ? x - y : collator.compare(x, y)) || (a.year || 9999) - (b.year || 9999);
+  });
+  shelf.replaceChildren(...cards.map(card));
+}
+
 function draw() {
   const words = searchWords(), list = current(), sort = currentSort();
-  shown = (list ? inList(list) : tracks).filter((track) => words.every((word) => track.text.includes(word)));
+  if (filter.only && !albums.has(filter.only)) filter.only = 0;
+  shown = base().filter((track) => words.every((word) => track.text.includes(word)) && passes(track));
   if (sort.key) {
     const value = VALUES[sort.key], turn = sort.down ? -1 : 1;
     shown.sort((a, b) => {
@@ -136,12 +224,14 @@ function draw() {
         draw();
       } }));
   }));
-  $("songs").hidden = !shown.length;
+  $("songs").hidden = !shown.length || onShelf();
   $("empty").hidden = shown.length > 0;
   $("empty").textContent = list && !list.tracks.length ? "まだ曲がありません。「すべての曲」に戻り、「曲を選ぶ」から入れてください。" : tracks.length ? "見つかりませんでした。"
     : "Spotify でアルバムを開き、「共有」からリンクをコピーして、上の欄に貼ってください。曲名、年、ジャケットなどを自動で入れます。";
   const seconds = shown.reduce((sum, track) => sum + (track.length || 0), 0);
   $("total").textContent = `${shown.length} 曲・${new Set(shown.map((t) => t.album_id)).size} 枚・${Math.floor(seconds / 3600)} 時間 ${Math.floor(seconds / 60) % 60} 分`;
+  drawFilters();
+  drawShelf();
   drawPlaylist();
   drawPicked();
 }
@@ -163,7 +253,7 @@ function pick(id, event) {
 }
 
 const links = (some) => some.map((track) => track.link).filter(Boolean);
-const canMove = () => view && !listSort.key && !searchWords().length;
+const canMove = () => view && !listSort.key && !narrowed();
 async function arrange(ids) {
   try { await call("PATCH", `/api/playlists/${view}`, { tracks: ids }); await load(); } catch (error) { say(error.message); }
 }
@@ -220,7 +310,7 @@ function drawPicked() {
   if (!canList) return;
   const all = $("pick-all"), count = shown.filter((track) => picked.has(track.id)).length;
   if (all) { all.checked = count > 0 && count === shown.length; all.indeterminate = count > 0 && count < shown.length; }
-  picker.hidden = picking || !tracks.length;
+  picker.hidden = picking || !tracks.length || onShelf();
   $("picked").hidden = !picking;
   const stop = h("button", { type: "button", textContent: "やめる", onclick: () => { stopPicking(); draw(); } });
   if (!picked.size) return $("picked").replaceChildren(h("span", {}, "左のチェックで曲を選んでください。Shift を押しながらだと、間の曲もまとめて選べます。"), stop);
@@ -254,10 +344,28 @@ function drawPicked() {
 
 // チェックの列は、曲を選ぶ間だけ出す
 const picker = h("button", { type: "button", hidden: true, textContent: "曲を選ぶ", onclick: () => { picking = true; say(); draw(); } });
-$("view")?.after(picker);
+const filterButton = h("button", { type: "button", hidden: true, textContent: "絞り込み", onclick: () => {
+  if (filtered()) return $("filters").querySelector("select").focus();
+  filtering = !filtering;
+  draw();
+} });
+const shelfButton = h("button", { type: "button", hidden: true, onclick: () => {
+  shelfOn = !onShelf();
+  filter.only = 0;
+  localStorage.setItem("shelf", shelfOn ? "1" : "");
+  draw();
+  $("songs").closest("main").scrollTop = 0;
+} });
+const shelfOrder = h("select", { hidden: true, ariaLabel: "ジャケットの並び順", onchange: () => { shelfSort = shelfOrder.value; localStorage.setItem("shelfSort", shelfSort); draw(); } },
+  Object.entries(SHELF_SORTS).map(([value, [text]]) => h("option", { value }, text)));
+shelfOrder.value = shelfSort;
+const shelf = h("div", { id: "shelf", hidden: true });
+$("songs").after(shelf);
+$("songs").closest("main").before(h("section", { id: "filters", ariaLabel: "絞り込み", hidden: true }));
+$("search").before(h("div", { className: "tools" }, ...[$("view"), shelfButton, shelfOrder, filterButton, picker].filter(Boolean)));
 function stopPicking() { picking = false; picked.clear(); lastPick = null; }
 
-function go(id) { stopPicking(); view = id; listSort = { key: "", down: false }; say(); }
+function go(id) { stopPicking(); view = id; filter = { ...NO_FILTER }; filtering = false; listSort = { key: "", down: false }; say(); }
 
 function drawPlaylist() {
   if (!canList) return;
@@ -275,7 +383,7 @@ function drawPlaylist() {
   } });
   $("playlist").replaceChildren(...[h("h1", {}, list.name),
     copy,
-    listSort.key && !searchWords().length && h("button", { type: "button", textContent: "この並びを曲順にする", onclick: () => { const ids = shown.map((track) => track.id); listSort = { key: "", down: false }; arrange(ids); } }),
+    listSort.key && !narrowed() && h("button", { type: "button", textContent: "この並びを曲順にする", onclick: () => { const ids = shown.map((track) => track.id); listSort = { key: "", down: false }; arrange(ids); } }),
     h("button", { type: "button", className: "end", textContent: "名前を変える", onclick: () => askName("名前を変える", list.name, "保存", (name) => call("PATCH", `/api/playlists/${list.id}`, { name })) }),
     remover("プレイリストを削除", problem, async () => { await call("DELETE", `/api/playlists/${list.id}`); go(0); await load(); }),
     problem].filter(Boolean));
