@@ -1,10 +1,11 @@
 import json
+import random
 import sqlite3
 
 import pytest
 from flask.testing import FlaskClient
 
-from music_notes import db, listening, musicbrainz, spotify, web
+from music_notes import db, listening, musicbrainz, shuffle, spotify, web
 from music_notes.app import create_app
 from music_notes.worker import COVER_TRIES, Worker
 
@@ -222,7 +223,7 @@ def test_deleting_during_fetch_leaves_nothing(client, path):
         return inner(url)
 
     run(path, fetch)
-    assert library(client) == {"albums": [], "tracks": [], "playlists": []}
+    assert library(client) == {"albums": [], "tracks": [], "playlists": [], "settings": {"sides": False}}
 
 
 # 編集
@@ -293,7 +294,7 @@ def test_delete(client, album):
     client.delete("/api/tracks/1")
     assert len(library(client)["tracks"]) == 1
     client.delete(f"/api/albums/{album}")
-    assert library(client) == {"albums": [], "tracks": [], "playlists": []}
+    assert library(client) == {"albums": [], "tracks": [], "playlists": [], "settings": {"sides": False}}
 
 
 # 守りと控え
@@ -441,12 +442,25 @@ def test_old_data_is_kept_when_playlists_are_added(tmp_path):
     db.prepare(path)
     db.prepare(path)
     saved = tmp_path / "backups" / "library-before-playlists.db"
-    for file, version in ((path, 2), (saved, 1)):
+    for file, version in ((path, db.VERSION), (saved, 1)):
         with db.connect(file) as con:
             assert con.execute("PRAGMA user_version").fetchone()[0] == version
             assert con.execute("SELECT title FROM albums").fetchone()[0] == "Candy"
     with db.connect(path) as con:
         assert con.execute("SELECT count(*) FROM playlists").fetchone()[0] == 0
+        assert not db.setting(con, "sides")
+
+
+def test_old_data_is_kept_when_sides_are_added(tmp_path):
+    path = tmp_path / "library.db"
+    con = sqlite3.connect(path)
+    con.executescript(f"{db.SCHEMA} {db.PLAYLISTS} PRAGMA user_version = 2; INSERT INTO albums (title) VALUES ('Candy');"
+                      "INSERT INTO tracks (album_id, position, title) VALUES (1, 1, 'Candy');")
+    con.close()
+    db.prepare(path)
+    assert (tmp_path / "backups" / "library-before-sides.db").exists()
+    with db.connect(path) as con:
+        assert tuple(con.execute("SELECT title, side, spot FROM tracks").fetchone()) == ("Candy", "", None)
 
 
 # 再生
@@ -478,3 +492,229 @@ def test_play_command(monkeypatch):
     assert ran[0][-3:] == ["OpenUri", "s", "spotify:track:" + "b" * 22] and "--auto-start=no" in ran[0]
     listening.play(ALBUM)
     assert ran[-1][-1] == "spotify:album:" + "a" * 22
+
+
+# 初めて出たときの面と曲順
+
+def pressing(mbid, tracks, form='12" Vinyl', date="1957"):
+    """tracks は [(番号, 曲名, 録音の番号)] を、盤ごとに並べたもの。"""
+    whole = {"id": mbid, "date": date, "status": "Official", "media": [
+        {"format": form, "track-count": len(one),
+         "tracks": [{"number": n, "title": title, "recording": {"id": r}} for n, title, r in one]} for one in tracks]}
+    brief = {**whole, "media": [{k: v for k, v in medium.items() if k != "tracks"} for medium in whole["media"]]}
+    return whole, brief
+
+
+def editions_site(*pressings, **more):
+    return {**{f"release/{whole['id']}?fmt=json&inc=recordings": whole for whole, _ in pressings},
+            "release-group=g1": {"release-count": len(pressings), "releases": [brief for _, brief in pressings]}, **more}
+
+
+def owned(*titles):
+    return [{"id": i, "title": title, "mbid": f"r{i}"} for i, title in enumerate(titles, 1)]
+
+
+def find(site, tracks):
+    return musicbrainz.find_sides(lambda url: json.loads(Site(**site)(url) or b"null"), "g1", tracks)
+
+
+def test_sides_and_bonus_come_from_the_first_lp():
+    first = pressing("p1", [[("A1", "Two", "x"), ("A2", "One", "r1"), ("B1", "Three", "y")]])
+    later = pressing("p2", [[("A1", "One", "r1")]], date="1990")
+    assert find(editions_site(later, first), owned("One", "Two (Remastered 2001)", "Three", "Three (alternate take)")) == [
+        {"form": "LP", "year": 1957, "first": True, "order": [[2, "A"], [1, "A"], [3, "B"]], "missing": []}]
+
+
+def test_lp_without_side_letters_gives_way_to_a_later_one():
+    plain = pressing("p1", [[("1", "One", "r1"), ("2", "Two", "r2")]])
+    later = pressing("p2", [[("A", "One", "r1"), ("B", "Two", "r2")]], date="1980")
+    one, = find(editions_site(plain, later), owned("One", "Two"))
+    assert (one["year"], one["first"], one["order"]) == (1980, False, [[1, "A"], [2, "B"]])
+    assert find(editions_site(plain), owned("One", "Two")) == []
+
+
+def test_second_record_continues_the_letters():
+    double = pressing("p1", [[("A1", "One", "r1"), ("B1", "Two", "r2")], [("A1", "Three", "r3"), ("B1", "Four", "r4")]])
+    assert [side for _, side in find(editions_site(double), owned("One", "Two", "Three", "Four"))[0]["order"]] == list("ABCD")
+
+
+def test_cd_comes_first_when_both_are_original():
+    cd = pressing("p1", [[("1", "One", "r1"), ("2", "Two", "r2")]], "CD", "1999-03")
+    lp = pressing("p2", [[("A1", "One", "r1"), ("B1", "Two", "r2")]], date="1999")
+    reissue = pressing("p3", [[("1", "One", "r1")]], "CD", "2015")
+    found = find(editions_site(reissue, lp, cd), owned("One", "Two", "Bonus"))
+    assert [(one["form"], one["order"]) for one in found] == [("CD", [[1, "1"], [2, "1"]]), ("LP", [[1, "A"], [2, "B"]])]
+
+
+def test_cd_before_cds_existed_is_ignored():
+    songs = [("A1", "One", "r1")]
+    found = find(editions_site(pressing("p1", [songs]), pressing("p2", [songs], "CD")), owned("One"))
+    assert [one["form"] for one in found] == ["LP"]
+
+
+def test_numbered_parts_are_not_mixed_up():
+    lp = pressing("p1", [[("A1", "Another Brick, Part 1", "x"), ("A2", "Another Brick, Part 2", "y"), ("B1", "Colour", "z")]])
+    one, = find(editions_site(lp), owned("Another Brick, Part 2", "Color"))
+    assert one["order"] == [[1, "A"], [2, "B"]] and one["missing"] == ["Another Brick, Part 1"]
+
+
+LP = pressing("p1", [[("A1", "Candy", "r1")]])
+
+
+def test_nothing_is_asked_while_the_setting_is_off(client, path, album):
+    site = Site(**editions_site(LP))
+    assert client.post("/api/sides/find").status_code == 400
+    assert client.post(f"/api/albums/{album}/sides/find").status_code == 400
+    with db.connect(path) as con:
+        con.execute("UPDATE albums SET sides_state = 'wait'")
+    run(path, site)
+    assert site.asked == [] and client.get("/api/heard").json["sides"] is None
+
+
+def test_new_album_looks_for_sides_when_on(client, path):
+    client.patch("/api/settings", json={"sides": True})
+    client.post("/api/albums", json={"link": ALBUM})
+    run(path, full_site(**editions_site(LP)))
+    data = library(client)
+    assert data["settings"] == {"sides": True} and data["albums"][0]["sides_state"] == "found"
+    assert [t["side"] for t in data["tracks"]] == ["", ""]  # 確かめるまで入れない
+
+
+def test_all_albums_are_searched_stopped_and_accepted(client, path, album):
+    client.patch("/api/settings", json={"sides": True})
+    assert client.get("/api/heard").json["sides"]["new"] == 1
+    assert client.post("/api/sides/find").json["wait"] == 1
+    assert client.post("/api/sides/stop").json["new"] == 1
+    client.post("/api/sides/find")
+    run(path, Site(**editions_site(LP)))
+    assert client.get("/api/heard").json["sides"]["sure"] == 1
+    assert client.post("/api/sides/accept").json["done"] == 1
+    assert [(t["side"], t["spot"]) for t in library(client)["tracks"]] == [("A", 1), ("+", 2)]
+
+
+def test_sides_by_hand_are_kept(client, path, album):
+    client.patch("/api/settings", json={"sides": True})
+    url = f"/api/albums/{album}/sides"
+    assert client.put(url, json={"tracks": [[2, "A"], [1, "B"]]}).status_code == 200
+    client.post(url + "/find")
+    run(path, Site(**editions_site(LP)))
+    assert client.post("/api/sides/accept").status_code == 200  # 手で入れたものは、まとめて入れても変わらない
+    client.patch("/api/settings", json={"sides": False})
+    tracks = library(client)["tracks"]
+    assert [(t["id"], t["side"], t["spot"], t["position"]) for t in tracks] == [(1, "B", 2, 1), (2, "A", 1, 2)]
+    client.put(url, json={"tracks": [[1, ""], [2, ""]]})
+    assert [(t["side"], t["spot"]) for t in library(client)["tracks"]] == [("", None), ("", None)]
+
+
+@pytest.mark.parametrize("rows", [None, [[1, "A"]], [[1, "A"], [1, "A"]], [[1, "a"], [2, "A"]], [[1, "0"], [2, "A"]],
+                                  [[1, "A"], [2, "B"], [9, "B"]], [["1", "A"], [2, "B"]]])
+def test_wrong_sides_change_nothing(client, album, rows):
+    assert client.put(f"/api/albums/{album}/sides", json={"tracks": rows}).status_code == 400
+    assert {t["side"] for t in library(client)["tracks"]} == {""}
+
+
+def test_busy_site_keeps_the_sides_waiting(client, path, album):
+    client.patch("/api/settings", json={"sides": True})
+    client.post("/api/sides/find")
+    assert Worker(path, Site(**{"release-group=g1": web.Busy("503")}), gap=0).work_once() is web.Busy
+    assert client.get("/api/heard").json["sides"]["wait"] == 1
+
+
+def test_unreadable_sides_do_not_stop_the_rest(client, path, album):
+    client.patch("/api/settings", json={"sides": True})
+    client.post("/api/sides/find")
+    run(path, Site(**{"release-group=g1": b"<html>"}))
+    assert client.get("/api/heard").json["sides"]["none"] == 1
+
+
+def test_usual_edition_is_preferred_to_a_limited_one():
+    usual = [[("1", "One", "r1"), ("2", "Two", "r2")]]
+    limited = pressing("p0", [*usual, [("1", "Extra", "r3")]], "CD", "1999-01")
+    found = find(editions_site(limited, pressing("p1", usual, "CD", "1999-02"), pressing("p2", usual, "CD", "1999-03")),
+                 owned("One", "Two", "Extra", "Later bonus"))
+    assert found[0]["order"] == [[1, "1"], [2, "1"]]
+
+
+# シャッフル
+
+def songs(albums=12, length=lambda n: 180 + n * 37 % 200, artists=5):
+    """1枚につき A面3曲、B面3曲、ボーナス1曲。元の曲順は、今の曲順の逆。"""
+    return [{"id": a * 10 + i, "album_id": a, "artist": "", "album_artist": f"artist{a % artists}", "link": f"link{a}-{i}",
+             "length": length(a * 10 + i), "side": "AAABBB+"[i], "spot": 6 - i if i < 6 else 7}
+            for a in range(1, albums + 1) for i in range(7)]
+
+
+def ids(tracks):
+    return [t["id"] for t in tracks]
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_time_is_met_closely_with_songs(seed):
+    some = songs(60)
+    found = shuffle.make(some, ids(some), "track", 7200, rng=random.Random(seed))
+    assert abs(sum(map(shuffle.seconds, found)) - 7200) <= 90  # 一番短い曲の半分
+    assert len({c["tracks"][0]["id"] for c in found}) == len(found)
+    assert all(a["artist"] != b["artist"] for a, b in zip(found, found[1:]))
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_sides_stay_whole_and_apart(seed):
+    some = songs()
+    found = shuffle.make(some, ids(some), "side", 3 * 3600, rng=random.Random(seed))
+    for chunk in found:
+        first = 5 if chunk["side"] == "B" else 2
+        assert ids(chunk["tracks"]) == [chunk["album"] * 10 + first - i for i in range(3)]
+    assert all(a["album"] != b["album"] for a, b in zip(found, found[1:]))
+    assert abs(sum(map(shuffle.seconds, found)) - 3 * 3600) <= 600
+
+
+def test_albums_keep_the_first_order_and_bonus_goes_last():
+    some = songs(1)
+    assert ids(shuffle.make(some, [10], "album")[0]["tracks"]) == [15, 14, 13, 12, 11, 10]
+    whole, = shuffle.make(some, [11], "album", bonus=True)
+    assert whole["tracks"][-1]["side"] == "+" and [t["spot"] for t in whole["tracks"][:6]] == [1, 2, 3, 4, 5, 6]
+
+
+def test_album_without_sides_is_one_piece_in_the_present_order():
+    some = [{**t, "side": "", "spot": None} for t in songs(1)]
+    one, = shuffle.make(some, [12], "side")
+    assert ids(one["tracks"]) == ids(some)
+
+
+def test_lp_only_leaves_out_discs_bonus_and_unknown():
+    some = [{**t, "side": {2: "1", 3: ""}.get(t["album_id"], t["side"])} for t in songs(3)]
+    found = shuffle.make(some, ids(some), "side", bonus=True, lp=True)
+    assert sorted((c["album"], c["side"]) for c in found) == [(1, "A"), (1, "B")]
+    assert len(shuffle.make(some, ids(some), "album", lp=True)) == 3  # 片面のときだけ効く
+
+
+def test_only_playable_songs_and_doubles_once():
+    some = songs(2, artists=2)
+    some[0]["link"], some[1]["link"] = "", some[8]["link"]
+    found = shuffle.make(some, ids(some), "track")
+    links = [c["tracks"][0]["link"] for c in found]
+    assert "" not in links and len(set(links)) == len(links) == 10
+
+
+def test_busy_artist_is_not_repeated_when_avoidable():
+    some = [t for t in songs(4) if t["album_id"] == 1 or t["side"] == "A"]
+    many = [{**t, "side": "A", "album_artist": "one" if i % 2 else f"other{i}"} for i, t in enumerate(some[:15])]
+    for seed in range(20):
+        found = shuffle.make(many, ids(many), "track", rng=random.Random(seed))
+        assert all(a["artist"] != b["artist"] for a, b in zip(found, found[1:]))
+
+
+def test_shuffle_request(client, path, album):
+    ask = lambda **more: client.post("/api/shuffle", json={"tracks": [1, 2], "unit": "album", **more})
+    assert ask().status_code == 400  # URL がまだない
+    client.post(f"/api/albums/{album}/links", json={"text": f"{song('b')} {song('c')}"})
+    client.patch("/api/settings", json={"sides": True})
+    client.put(f"/api/albums/{album}/sides", json={"tracks": [[2, "A"], [1, "+"]]})
+    assert [c["tracks"] for c in ask().json["chunks"]] == [[2]]
+    assert [c["tracks"] for c in ask(bonus=True).json["chunks"]] == [[2, 1]]
+    assert [c["tracks"] for c in ask(unit="side", lp=True).json["chunks"]] == [[2]]
+    client.patch("/api/settings", json={"sides": False})
+    assert "LP" in ask(unit="side", lp=True).json["error"]
+    assert ask(minutes=60).json["chunks"] == [{"album": album, "side": "", "tracks": [1, 2], "seconds": 665}]
+    assert ask(unit="disc").status_code == ask(minutes=0).status_code == ask(tracks="x").status_code == 400
+    assert library(client)["playlists"] == []

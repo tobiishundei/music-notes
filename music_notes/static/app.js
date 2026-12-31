@@ -3,6 +3,7 @@ const $ = (id) => document.getElementById(id);
 const dialog = $("dialog");
 let albums = new Map(), tracks = [], opened = null, timer = null;
 // view は表示中のプレイリストの番号（0 はすべての曲）、picked は選んだ曲の番号
+let settings = {}, sideCounts = null;
 let playlists = [], canList = false, picking = false, view = 0, picked = new Set(), shown = [], lastPick = null, dragged = null;
 
 // 部品を作る。文字は必ず文字として入れるので、曲名に記号があっても安全
@@ -146,6 +147,9 @@ function counted(some, keys) {
   return [...counts].map(([key, { text, count }]) => [key, `${text}（${count}）`]);
 }
 
+const decades = (some) => counted(some, (t) => t.year ? [[String(Math.floor(t.year / 10) * 10), `${Math.floor(t.year / 10) * 10}年代`]] : []).sort(([a], [b]) => a - b);
+const genres = (some) => counted(some, (t) => [...new Map(genresOf(t).map((name) => [fold(name), name]))]).sort(([a], [b]) => collator.compare(a, b));
+
 function drawFilters() {
   const some = base(), on = filtered();
   filterButton.hidden = !tracks.length;
@@ -156,10 +160,8 @@ function drawFilters() {
   const none = (test) => some.some(test) ? [["none", `なし（${some.filter(test).length}）`]] : [];
   $("filters").replaceChildren(...[
     filterBox("rating", "評価", [...[5, 4, 3, 2, 1].map((n) => [String(n), n === 5 ? "★5" : `★${n} 以上`]), ...none((t) => !t.rating)]),
-    filterBox("decade", "年代", [...counted(some, (t) => t.year ? [[String(Math.floor(t.year / 10) * 10), `${Math.floor(t.year / 10) * 10}年代`]] : [])
-      .sort(([a], [b]) => a - b), ...none((t) => !t.year)]),
-    filterBox("genre", "ジャンル", [...counted(some, (t) => [...new Map(genresOf(t).map((name) => [fold(name), name]))]).sort(([a], [b]) => collator.compare(a, b)),
-      ...none((t) => !genresOf(t).length)]),
+    filterBox("decade", "年代", [...decades(some), ...none((t) => !t.year)]),
+    filterBox("genre", "ジャンル", [...genres(some), ...none((t) => !genresOf(t).length)]),
     filter.only > 0 && h("span", {}, `アルバム：${albums.get(filter.only)?.title ?? ""}`),
     h("button", { type: "button", textContent: on ? "絞り込みを解除" : "閉じる", onclick: () => { filter = { ...NO_FILTER }; filtering = false; draw(); filterButton.focus(); } })].filter(Boolean));
 }
@@ -344,6 +346,7 @@ function drawPicked() {
 
 // チェックの列は、曲を選ぶ間だけ出す
 const picker = h("button", { type: "button", hidden: true, textContent: "曲を選ぶ", onclick: () => { picking = true; say(); draw(); } });
+const mixer = h("button", { type: "button", hidden: true, textContent: "シャッフル", onclick: () => openMixer() });
 const filterButton = h("button", { type: "button", hidden: true, textContent: "絞り込み", onclick: () => {
   if (filtered()) return $("filters").querySelector("select").focus();
   filtering = !filtering;
@@ -362,7 +365,7 @@ shelfOrder.value = shelfSort;
 const shelf = h("div", { id: "shelf", hidden: true });
 $("songs").after(shelf);
 $("songs").closest("main").before(h("section", { id: "filters", ariaLabel: "絞り込み", hidden: true }));
-$("search").before(h("div", { className: "tools" }, ...[$("view"), shelfButton, shelfOrder, filterButton, picker].filter(Boolean)));
+$("search").before(h("div", { className: "tools" }, ...[$("view"), shelfButton, shelfOrder, filterButton, picker, mixer].filter(Boolean)));
 function stopPicking() { picking = false; picked.clear(); lastPick = null; }
 
 function go(id) { stopPicking(); view = id; filter = { ...NO_FILTER }; filtering = false; listSort = { key: "", down: false }; say(); }
@@ -392,12 +395,13 @@ function drawPlaylist() {
 const STATES = { url: "アルバムを探しています…", search: "アルバムを探しています…", release: "曲目を取得しています…", cover: "ジャケットを取得しています…" };
 
 function drawInbox() {
+  const sideNote = (album) => !settings.sides ? "" : album.sides_state === "wait" ? "面の候補を探しています。" : album.sides_state === "found" ? "面の候補があります。" : "";
   const waiting = [...albums.values()].filter((album) => album.waiting || album.state === "choose" || album.fresh);
   $("inbox").hidden = !waiting.length;
   $("inbox").replaceChildren(...waiting.map((album) => {
     const status = STATES[album.state] || (album.state === "choose" ? "確認が必要です" : "追加しました。ジャンルと曲の URL を入れられます。");
     return h("div", { className: "arrival" }, art(album),
-      h("p", {}, album.title || album.link, h("br"), h("small", {}, [status, album.problem].filter(Boolean).join(" "))),
+      h("p", {}, album.title || album.link, h("br"), h("small", {}, [status, album.problem, album.state === "done" && sideNote(album)].filter(Boolean).join(" "))),
       h("button", { type: "button", className: album.waiting ? "" : "primary", textContent: album.state === "choose" ? "選ぶ" : "開く", onclick: () => openAlbum(album.id) }),
       !album.waiting && album.state === "done" && h("button", { type: "button", textContent: "閉じる", onclick: async () => {
         try { await call("PATCH", `/api/albums/${album.id}`, { fresh: false }); await load(); } catch (error) { say(error.message); }
@@ -420,6 +424,9 @@ async function load() {
   // 古い画面や、起動し直す前のアプリでは、プレイリストを出さない
   canList = Boolean(data.playlists && $("view"));
   playlists = data.playlists || [];
+  settings = data.settings || {};
+  settingsButton.hidden = !data.settings;
+  mixer.hidden = !data.settings || !tracks.length;
   if (!current()) view = 0;
   const alive = new Set(tracks.map((track) => track.id));
   picked = new Set([...picked].filter((id) => alive.has(id)));
@@ -616,8 +623,242 @@ function openAlbum(id) {
   }) }, h("textarea", { name: "titles", rows: 2, ariaLabel: "追加する曲名（1行に1曲）", placeholder: "曲名を1行に1曲ずつ。最後の曲の後ろに入ります。", required: true }),
   addProblem, h("div", { className: "row" }, h("button", { textContent: "曲を追加" })));
   show(h("h2", {}, album.title), album.problem && h("p", { className: "soft" }, album.problem),
-    h("div", { className: "top" }, coverBox(album), form), h("h3", {}, "曲の URL をまとめて入れる"), links, h("h3", {}, "足りない曲を加える"), more);
+    h("div", { className: "top" }, coverBox(album), form), h("h3", {}, "曲の URL をまとめて入れる"), links, settings.sides && sideBox(album), h("h3", {}, "足りない曲を加える"), more);
 }
+
+// 初めて出たときの曲順と、LP の面やディスク。side は A〜Z（LP の面）、1〜99（ディスク）、+（ボーナス）、空（未設定）
+const isDisc = (side) => /^\d+$/.test(side);
+const sideName = (side) => side === "+" ? "ボーナス" : !side ? "まだ決めていない曲" : isDisc(side) ? `ディスク ${side}` : `${side}面`;
+const nextSide = (side) => isDisc(side) ? (Number(side) < 99 ? String(Number(side) + 1) : "") : side < "Z" ? String.fromCharCode(side.charCodeAt(0) + 1) : "";
+const sideRank = (side) => side === "+" ? 1000 : !side ? 1001 : isDisc(side) ? Number(side) : side.charCodeAt(0);
+const ownTracks = (id) => tracks.filter((track) => track.album_id === id).sort((a, b) => a.disc - b.disc || a.position - b.position);
+
+function sideGroups(rows) {
+  const groups = new Map();
+  for (const [id, side] of rows) groups.set(side, [...(groups.get(side) || []), id]);
+  return [...groups];
+}
+const summary = (rows) => sideGroups(rows).map(([side, ids]) => `${sideName(side)} ${ids.length}曲`).join("、");
+
+function sideBox(album, draft, changed = false, message = "") {
+  const own = ownTracks(album.id), byId = new Map(own.map((track) => [track.id, track])), problem = note();
+  problem.textContent = message;
+  const saved = own.some((track) => track.side);
+  const inOrder = (rows) => rows.map((row, i) => [row, i]).sort(([a, i], [b, j]) => sideRank(a[1]) - sideRank(b[1]) || i - j).map(([row]) => row);
+  const current = () => inOrder([...own].sort((a, b) => (a.spot ?? 9999) - (b.spot ?? 9999)).map((track) => [track.id, track.side]));
+  const fromChoice = (choice) => {
+    const order = choice.order.filter(([id]) => byId.has(id)), used = new Set(order.map(([id]) => id));
+    return [...order, ...own.filter((track) => !used.has(track.id)).map((track) => [track.id, "+"])];
+  };
+  const choices = album.sides_state === "found" ? album.sides : [];
+  const rows = draft || (saved ? current() : choices.length ? fromChoice(choices[0]) : null);
+  const box = h("section", { id: "sides" });
+  if (changed) box.dataset.changed = "1";
+  const redraw = (next, edited = true) => { const top = dialog.scrollTop; box.replaceWith(sideBox(albums.get(album.id), next, edited)); dialog.scrollTop = top; };
+  const save = (value) => action(problem, async () => {
+    await call("PUT", `/api/albums/${album.id}/sides`, { tracks: value });
+    delete box.dataset.changed;
+    await load();
+    redraw(undefined, false);
+  });
+
+  const parts = [h("h3", {}, "初めて出たときの面と曲順")];
+  if (album.sides_state === "wait") parts.push(h("p", { className: "soft", role: "status" }, "MusicBrainz で候補を探しています。混んでいると時間がかかります。閉じてもかまいません。"));
+  else if (choices.length) parts.push(h("p", { className: "soft" }, saved ? "候補から選び直せます。" : "候補が見つかりました。確かめてから「この内容で入れる」を押してください。"),
+    choices.map((choice) => {
+      const value = fromChoice(choice), on = rows && JSON.stringify(rows) === JSON.stringify(value);
+      return h("button", { type: "button", className: "choice", ariaPressed: String(on), onclick: () => redraw(value) },
+        h("span", {}, h("strong", {}, `${choice.year}年の ${choice.form}${choice.first ? "" : "（再発）"}`), h("br"), summary(value),
+          choice.missing.length > 0 && h("small", {}, h("br"), `このアルバムにない曲：${choice.missing.join("、")}`)));
+    }));
+  else if (!saved) parts.push(h("p", { className: "soft" }, album.sides_state === "none" ? "候補は見つかりませんでした。手で区切れます。" : "候補を探すか、手で区切ります。"));
+
+  const canFind = album.group_mbid && album.state === "done" && album.sides_state !== "wait";
+  const find = canFind && h("button", { type: "button", textContent: album.sides_state === "" ? "候補を探す" : "候補を探し直す", onclick: action(problem, async () => {
+    await call("POST", `/api/albums/${album.id}/sides/find`, {});
+    delete box.dataset.changed;
+    await load();
+    redraw(undefined, false);
+  }) });
+
+  if (!rows) {
+    const start = (disc) => redraw(own.map((track) => [track.id, disc ? String(Math.min(99, track.disc)) : "A"]));
+    parts.push(problem, h("div", { className: "row" }, find, own.length > 0 && [
+      h("button", { type: "button", textContent: "LP として手で区切る", onclick: () => start(false) }),
+      h("button", { type: "button", textContent: "CD・配信として手で区切る", onclick: () => start(true) })]));
+    box.append(...parts.flat(Infinity).filter(Boolean));
+    return box;
+  }
+
+  const sides = [...new Set(rows.map(([, side]) => side))];
+  const shiftRow = (i, step) => {
+    const next = rows.map((row) => [...row]), near = next[i + step];
+    // 面の境目では、曲順はそのままで、隣の面へ移す
+    if (!near) return;
+    if (near[1] !== next[i][1]) next[i][1] = near[1]; else [next[i], next[i + step]] = [near, next[i]];
+    redraw(next);
+  };
+  const split = (i, side) => redraw(inOrder(rows.map(([id, old], n) => [id, n >= i && old === rows[i][1] ? side : old])));
+  const small = (text, label, work, disabled = false) => h("button", { type: "button", textContent: text, ariaLabel: label, title: label, disabled, onclick: work });
+  const list = h("div", { className: "sides" });
+  rows.forEach(([id, side], i) => {
+    const track = byId.get(id), first = i === 0 || rows[i - 1][1] !== side;
+    if (first) {
+      const seconds = rows.filter((row) => row[1] === side).reduce((sum, row) => sum + (byId.get(row[0]).length || 0), 0);
+      list.append(h("h4", {}, sideName(side), " ", h("span", { className: "soft" }, clock(seconds))));
+    }
+    const normal = side && side !== "+", next = normal && nextSide(side);
+    list.append(h("div", { className: "song" }, h("span", { className: "name", title: track.title }, track.title), h("span", { className: "soft" }, clock(track.length)),
+      next && !first && small(`ここから${sideName(next)}`, `${track.title} から ${sideName(next)} にする`, () => split(i, next)),
+      normal && small("ここからボーナス", `${track.title} からボーナスにする`, () => split(i, "+")),
+      small("▲", `${track.title} を上へ`, () => shiftRow(i, -1), i === 0), small("▼", `${track.title} を下へ`, () => shiftRow(i, 1), i === rows.length - 1)));
+  });
+  const main = sides.filter((side) => side && side !== "+"), disc = main.some(isDisc);
+  const convert = () => redraw(rows.map(([id, side]) => {
+    const n = main.indexOf(side);
+    return [id, n < 0 ? side : disc ? String.fromCharCode(65 + Math.min(n, 25)) : String(n + 1)];
+  }));
+  parts.push(list, problem, h("div", { className: "row" },
+    h("button", { type: "button", className: "primary", textContent: "この内容で入れる", disabled: saved && !changed, onclick: save(rows) }),
+    changed && h("button", { type: "button", textContent: "変更をやめる", onclick: () => redraw(undefined, false) }),
+    main.length > 0 && h("button", { type: "button", textContent: disc ? "LP の面に変える" : "CD・配信のディスクに変える", onclick: convert }), find,
+    saved && remover("面の情報を消す", problem, () => save(own.map((track) => [track.id, ""]))({ preventDefault() {}, currentTarget: {} }))));
+  box.append(...parts.flat(Infinity).filter(Boolean));
+  return box;
+}
+
+function refreshSides() {
+  const box = $("sides");
+  if (box && opened && !box.dataset.changed && albums.has(opened)) box.replaceWith(sideBox(albums.get(opened)));
+}
+
+// シャッフル。混ぜるのはアプリ側で、ここでは条件を選び、結果を見せて保存する
+const UNITS = { track: "曲", side: "片面", album: "アルバム" };
+let mix = { unit: "track", time: "120", minutes: "", bonus: false, lp: false };
+try { mix = { ...mix, ...JSON.parse(localStorage.getItem("mix")) }; } catch { /* 初回 */ }
+
+function openMixer() {
+  opened = null;
+  const problem = note(), result = h("div", { id: "mixed" });
+  const option = (value, text) => h("option", { value }, text);
+  const pickBox = (name, label, value, options) => { const box = h("select", { name }, options); box.value = value; if (box.selectedIndex < 0) box.selectedIndex = 0; return h("label", {}, label, box); };
+  const now = [...shown], special = narrowed();
+  const sources = [option("all", `すべての曲（${tracks.length}）`), special && option("shown", `今の絞り込み（${now.length}）`),
+    ...playlists.map((list) => option(String(list.id), `${list.name}（${list.tracks.length}）`))].filter(Boolean);
+  const units = Object.entries(UNITS).filter(([unit]) => unit !== "side" || settings.sides).map(([unit, text]) => option(unit, text));
+  const times = [["60", "1時間"], ["90", "1時間半"], ["120", "2時間"], ["180", "3時間"], ["240", "4時間"], ["300", "5時間"], ["", "決めない（全部）"], ["other", "分で決める"]];
+  const minutes = field("minutes", "分", mix.minutes, { inputMode: "numeric", placeholder: "75" });
+  const bonus = h("input", { type: "checkbox", name: "bonus", checked: mix.bonus });
+  const lp = h("input", { type: "checkbox", name: "lp", checked: mix.lp });
+  const bonusLine = h("label", { className: "check" }, bonus, h("span", {}, "ボーナストラックも入れる"));
+  const lpLine = h("label", { className: "check" }, lp, h("span", {}, "LP の面だけを使う（CD や、面の情報がないアルバムは入れない）"));
+  const hint = h("p", { className: "soft" });
+  const songsOf = (source) => source === "all" ? tracks : source === "shown" ? now : inList(playlists.find((list) => String(list.id) === source));
+  // 年代とジャンルの候補と曲数は、「どこから」に合わせて変える
+  const narrow = () => {
+    const some = songsOf(form.elements.source.value);
+    for (const [name, options, none] of [["decade", decades(some), "すべて（年が入っていません）"], ["genre", genres(some), "すべて（ジャンルが入っていません）"]]) {
+      const box = form.elements[name], before = box.value;
+      box.replaceChildren(option("", options.length ? "すべて" : none), ...options.map(([value, text]) => option(value, text)));
+      box.value = options.some(([value]) => value === before) ? before : "";
+      box.disabled = !options.length;
+    }
+  };
+  const button = h("button", { className: "primary", textContent: "混ぜる" });
+  const settle = () => {
+    minutes.hidden = form.elements.time.value !== "other";
+    const unit = form.elements.unit.value;
+    lpLine.hidden = !settings.sides || unit !== "side";
+    bonusLine.hidden = !settings.sides || (unit === "side" && lp.checked);
+    hint.textContent = unit === "track" ? "1曲ずつ混ぜます。" : unit === "side"
+      ? "面の中の曲順はそのままで、面の順番を混ぜます。" + (lp.checked ? "" : "CD はディスクごと、面の情報がないアルバムは1枚まるごとです。") + "選んだ範囲の曲を含む面を、まるごと使います。"
+      : "アルバムの中の曲順はそのままで、アルバムの順番を混ぜます。選んだ範囲の曲を含むアルバムを、まるごと使います。";
+    if (form.elements.time.value && unit !== "track") hint.textContent += "途中では切らないので、時間は前後します。";
+  };
+  const form = h("form", { onchange: (event) => { if (event.target.name === "source") narrow(); settle(); result.replaceChildren(); button.textContent = "混ぜる"; }, onsubmit: action(problem, async () => {
+    const { source, unit, time, minutes: typed, decade, genre } = read(form);
+    if (time === "other" && !typed.trim()) throw new Error("何分にするかを入れてください。");
+    mix = { unit, time, minutes: typed, bonus: bonus.checked, lp: lp.checked };
+    localStorage.setItem("mix", JSON.stringify(mix));
+    const ids = songsOf(source).filter((track) => (!decade || TESTS.decade(track, decade)) && (!genre || TESTS.genre(track, genre))).map((track) => track.id);
+    if (!ids.length) throw new Error("この年代とジャンルの両方に合う曲がありません。");
+    const { chunks } = await call("POST", "/api/shuffle", { tracks: ids, unit, minutes: time === "other" ? typed : time, bonus: bonus.checked, lp: lp.checked });
+    button.textContent = "もう一度混ぜる";
+    result.replaceChildren(...mixed(chunks, unit, problem));
+  }) }, h("h2", {}, "シャッフル"), h("div", { className: "fields" },
+    pickBox("source", "どこから", special ? "shown" : view ? String(view) : "all", sources), pickBox("unit", "何を単位に", mix.unit, units),
+    pickBox("decade", "年代", "", [option("", "すべて")]), pickBox("genre", "ジャンル", "", [option("", "すべて")]),
+    pickBox("time", "時間", mix.time, times.map(([value, text]) => option(value, text))), minutes),
+  hint, lpLine, bonusLine,
+  problem, h("div", { className: "row" }, button, closer()));
+  narrow();
+  settle();
+  show(form, result);
+}
+
+function mixed(chunks, unit, problem) {
+  const byId = new Map(tracks.map((track) => [track.id, track])), ids = chunks.flatMap((chunk) => chunk.tracks);
+  const total = chunks.reduce((sum, chunk) => sum + chunk.seconds, 0), day = new Date();
+  const name = field("name", "名前", `${UNITS[unit]}シャッフル ${day.getMonth() + 1}月${day.getDate()}日`, { wide: true, required: true, maxLength: 200 });
+  const count = unit === "track" ? "" : `${chunks.length} ${unit === "side" ? "面" : "枚"}・`;
+  return [h("h3", {}, `${count}${ids.length} 曲・${clock(total)}`),
+    h("form", { onsubmit: action(problem, async (event) => {
+      const { id } = await call("POST", "/api/playlists", { name: read(event.target).name, tracks: ids });
+      dialog.close();
+      go(id);
+      await load();
+      say("保存しました。「URL をコピー」で Spotify のプレイリストに貼れます。聴くときは、Spotify のシャッフルをオフにしてください。");
+    }) }, h("div", { className: "fields" }, name), h("div", { className: "row" }, h("button", { textContent: "プレイリストに保存" }))),
+    h("ol", { className: "mixed" }, chunks.map((chunk) => {
+      const first = byId.get(chunk.tracks[0]), album = albums.get(chunk.album);
+      return h("li", {}, h("span", { className: "name" }, unit === "track" ? first?.title : [album?.title, chunk.side && sideName(chunk.side)].filter(Boolean).join(" — "), " ",
+        h("span", { className: "soft" }, unit === "track" ? first?.shownArtist : `${album?.artist}・${chunk.tracks.length} 曲`)), h("span", { className: "soft" }, clock(chunk.seconds)));
+    }))];
+}
+
+// 設定
+function openSettings() {
+  opened = null;
+  const problem = note(), all = h("div", { id: "all-sides" });
+  const check = h("input", { type: "checkbox", checked: Boolean(settings.sides), onchange: async () => {
+    problem.textContent = "";
+    check.disabled = true;
+    try { await call("PATCH", "/api/settings", { sides: check.checked }); await load(); await checkHeard(); }
+    catch (error) { problem.textContent = error.message; check.checked = Boolean(settings.sides); }
+    check.disabled = false;
+    drawAllSides();
+  } });
+  show(h("h2", {}, "設定"), h("label", { className: "check" }, check, h("span", {}, "LP の面とボーナストラックの情報を使う")),
+    h("p", { className: "soft" }, "アルバムの編集画面で、A面・B面やボーナストラックの区切りと、初めて出たときの曲順を持てます。新しく入れるアルバムは、候補を自動で探します。オフにしても、入れた情報は消えません。"),
+    problem, all, h("div", { className: "row" }, closer()));
+  drawAllSides();
+  checkHeard();
+}
+
+function drawAllSides() {
+  const box = $("all-sides");
+  if (!box) return;
+  if (!settings.sides || !sideCounts) return box.replaceChildren();
+  const problem = note(), n = sideCounts;
+  const work = (name) => action(problem, async () => { sideCounts = await call("POST", `/api/sides/${name}`, {}); await load(); drawAllSides(); });
+  // 確かめ待ちのアルバムを、上から順に開く
+  const review = [...albums.values()].filter((album) => album.sides_state === "found" && !ownTracks(album.id).some((track) => track.side));
+  box.replaceChildren(...[h("h3", {}, "登録済みのアルバム"),
+    h("p", { role: "status" }, `入力済み ${n.done} 枚・候補あり ${review.length} 枚・見つからない ${n.none} 枚・まだ調べていない ${n.new} 枚`),
+    n.wait > 0 && h("p", { className: "soft" }, `調べています。残り ${n.wait} 枚。閉じても裏で続き、アプリを終了しても次の起動で続きから調べます。`),
+    problem,
+    h("div", { className: "row" }, ...[
+      n.wait > 0 ? h("button", { type: "button", textContent: "調べるのを止める", onclick: work("stop") })
+        : n.new > 0 && h("button", { type: "button", textContent: `まだの ${n.new} 枚を調べる`, onclick: work("find") }),
+      n.sure > 0 && h("button", { type: "button", className: "primary", textContent: `よく合う ${n.sure} 枚をまとめて入れる`, onclick: work("accept") })].filter(Boolean)),
+    n.sure > 0 && h("p", { className: "soft" }, "「よく合う」は、候補が1つだけで、初めの年の盤と全曲が合ったアルバムです。"),
+    review.length > 0 && h("details", { open: Boolean(box.querySelector("details")?.open) }, h("summary", {}, `候補があるアルバム ${review.length} 枚`),
+      review.map((album) => h("button", { type: "button", className: "choice", onclick: () => { openAlbum(album.id); $("sides")?.scrollIntoView(); } },
+        h("span", {}, album.title, " ", h("span", { className: "soft" }, album.artist)))))].filter(Boolean));
+}
+
+const settingsButton = h("button", { type: "button", id: "settings", hidden: true, textContent: "設定", onclick: openSettings });
+$("quit")?.before(h("span", { className: "gap" }), settingsButton);
 
 // 操作
 dialog.addEventListener("close", () => { opened = null; });
@@ -655,17 +896,28 @@ $("by-name").addEventListener("click", () => {
 
 // Spotify で再生した曲に URL が付いたら、表を読み直す
 let heard = null;
-const listening = setInterval(async () => {
+async function checkHeard() {
   if (document.hidden) return;
   try {
-    const { count, title } = await call("GET", "/api/heard");
+    const { count, title, sides } = await call("GET", "/api/heard");
+    if (sides) {
+      const before = sideCounts;
+      sideCounts = sides;
+      // 調べている間は、見ている画面に関わるときだけ読み直す
+      if (before && JSON.stringify(before) !== JSON.stringify(sides) && (dialog.open || !sides.wait)) {
+        await load();
+        refreshSides();
+      }
+      if (JSON.stringify(before) !== JSON.stringify(sides)) drawAllSides();
+    }
     if (heard !== null && count > heard) {
       await load();
       $("total").append(`　♪ 「${title}」に URL を付けました`);
     }
     heard = count;
   } catch { /* 終了中など。操作したときに知らせる */ }
-}, 3000);
+}
+const listening = setInterval(checkHeard, 3000);
 
 $("quit")?.addEventListener("click", async () => {
   try {

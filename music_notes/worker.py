@@ -108,13 +108,35 @@ class Worker:
                 "group_mbid": disc["group_mbid"], "genres": json.dumps(disc["genres"], ensure_ascii=False),
                 "choices": "[]"}, disc["tracks"]
 
+    def _sides(self):
+        """面の候補を1枚分探す。設定がオフの間は、外部に問い合わせない。"""
+        with db.connect(self.path) as con:
+            row = con.execute("SELECT id, group_mbid FROM albums WHERE sides_state = 'wait' AND state = 'done' "
+                              "ORDER BY id DESC LIMIT 1").fetchone()
+            if not row or not db.setting(con, "sides"):
+                return None
+            tracks = [dict(one) for one in con.execute(
+                "SELECT id, title, mbid FROM tracks WHERE album_id = ? ORDER BY disc, position, id", (row["id"],))]
+        try:
+            found = musicbrainz.find_sides(self.ask, row["group_mbid"], tracks) if row["group_mbid"] else []
+        except (web.Busy, web.Offline) as error:
+            return type(error)
+        except Exception:  # 読めない返事。手でも入れられるので、次へ進む
+            found = []
+        self.answers.clear()
+        with db.connect(self.path) as con:
+            # 探す間に手で入れたり、止めたりしていれば、何もしない
+            con.execute("UPDATE albums SET sides = ?, sides_state = ? WHERE id = ? AND sides_state = 'wait'",
+                        (json.dumps(found, ensure_ascii=False), "found" if found else "none", row["id"]))
+        return True
+
     def work_once(self):
         """仕事がなければ None、進めば True、待ってやり直すなら例外の種類。"""
         with db.connect(self.path) as con:
             row = con.execute("SELECT * FROM albums WHERE state IN ('url', 'search', 'release', 'cover') "
                               "ORDER BY id LIMIT 1").fetchone()
         if not row:
-            return None
+            return self._sides()
         result, tracks = True, []
         try:
             values, tracks = self._step(row)
@@ -146,6 +168,8 @@ class Worker:
                     "INSERT INTO tracks (album_id, disc, position, title, artist, composer, year, length, mbid) "
                     "VALUES (:album_id, :disc, :position, :title, :artist, :composer, :year, :length, :mbid)",
                     [{**track, "album_id": row["id"]} for track in tracks])
+                if db.setting(con, "sides"):
+                    con.execute("UPDATE albums SET sides_state = 'wait' WHERE id = ?", (row["id"],))
         return result
 
     def run(self):

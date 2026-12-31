@@ -6,7 +6,7 @@ import sqlite3
 
 from flask import Flask, Response, abort, jsonify, render_template, request
 
-from . import db, spotify
+from . import db, shuffle, spotify
 from .worker import image_type
 
 HOST = "127.0.0.1"
@@ -82,6 +82,31 @@ def _tracks(value):
     return list(dict.fromkeys(value))
 
 
+# 候補があり、まだ面を入れていないアルバム
+FOUND = ("SELECT id, sides FROM albums WHERE sides_state = 'found' "
+         "AND NOT EXISTS (SELECT 1 FROM tracks WHERE album_id = albums.id AND side <> '')")
+
+
+def _sure(album):
+    """見比べなくても入れてよい候補。形が1つだけで、初めの年の盤と全曲が合うもの。"""
+    choices = json.loads(album["sides"])
+    return choices[0] if len(choices) == 1 and choices[0]["first"] and not choices[0]["missing"] else None
+
+
+def _side_counts(con):
+    rows = con.execute("SELECT sides_state, group_mbid, state FROM albums").fetchall()
+    return {**{name: sum(row["sides_state"] == name for row in rows) for name in ("wait", "found", "none", "done")},
+            "new": sum(not row["sides_state"] and row["group_mbid"] != "" and row["state"] == "done" for row in rows),
+            "sure": sum(_sure(row) is not None for row in con.execute(FOUND))}
+
+
+def _set_sides(con, album, order):
+    """[(曲の番号, 面)] を、初めて出たときの曲順として入れる。"""
+    con.executemany("UPDATE tracks SET side = ?, spot = ? WHERE id = ? AND album_id = ?",
+                    [(side, spot if side else None, number, album) for spot, (number, side) in enumerate(order, 1)])
+    _set(con, "albums", ("id", album), {"sides_state": "done" if any(side for _, side in order) else ""})
+
+
 def _fill(con, playlist, ids):
     """プレイリストの中身を、この並びに入れ替える。もうない曲は飛ばす。"""
     con.execute("DELETE FROM playlist_tracks WHERE playlist_id = ?", (playlist,))
@@ -142,21 +167,24 @@ def create_app(path, port, wake=lambda: None, listener=None, quit=lambda: None, 
     @app.get("/api/heard")
     def heard():
         """再生した曲に自動で付けた URL の数。画面が、読み直すかどうかを決めるために使う。"""
-        return jsonify(count=listener.count if listener else 0, title=listener.title if listener else "")
+        with db.connect(path) as con:
+            sides = _side_counts(con) if db.setting(con, "sides") else None
+        return jsonify(count=listener.count if listener else 0, title=listener.title if listener else "", sides=sides)
 
     @app.get("/api/library")
     def library():
         with db.connect(path) as con:
             albums = [dict(row) for row in con.execute(
-                "SELECT id, title, artist, link, mbid, genres, choices, state, problem, fresh, created_at, "
-                "cover_version, cover IS NOT NULL AS has_cover FROM albums ORDER BY id DESC")]
+                "SELECT id, title, artist, link, mbid, group_mbid, genres, choices, state, problem, fresh, created_at, "
+                "cover_version, cover IS NOT NULL AS has_cover, sides, sides_state FROM albums ORDER BY id DESC")]
             tracks = [dict(row) for row in con.execute("SELECT * FROM tracks ORDER BY album_id DESC, disc, position, id")]
             playlists = [{**dict(row), "tracks": _playlist_ids(con, row["id"])}
                          for row in con.execute("SELECT id, name FROM playlists ORDER BY id DESC")]
+            settings = {"sides": db.setting(con, "sides")}
         for album in albums:
-            album.update(genres=json.loads(album["genres"]), choices=json.loads(album["choices"]),
+            album.update(sides=json.loads(album["sides"]), genres=json.loads(album["genres"]), choices=json.loads(album["choices"]),
                          waiting=album["state"] in WAITING)
-        return jsonify(albums=albums, tracks=tracks, playlists=playlists)
+        return jsonify(albums=albums, tracks=tracks, playlists=playlists, settings=settings)
 
     @app.post("/api/albums")
     def add_album():
@@ -281,6 +309,65 @@ def create_app(path, port, wake=lambda: None, listener=None, quit=lambda: None, 
             con.executemany("UPDATE tracks SET link = ? WHERE id = ?", zip(links, ids))
         return jsonify(count=min(len(links), len(ids)))
 
+    @app.patch("/api/settings")
+    def edit_settings():
+        on = body().get("sides")
+        if type(on) is not bool:
+            abort(400)
+        with db.connect(path) as con:
+            con.execute("INSERT INTO settings VALUES ('sides', ?) ON CONFLICT (name) DO UPDATE SET value = excluded.value",
+                        ("1" if on else "0",))
+        wake()
+        return jsonify(ok=True)
+
+    @app.post("/api/sides/<any(find, stop, accept):work>")
+    def all_sides(work):
+        """登録済みのアルバムの面を、まとめて探す・止める・合っている候補を入れる。"""
+        with db.connect(path) as con:
+            if not db.setting(con, "sides"):
+                raise Bad("設定がオフになっています。")
+            if work == "find":
+                con.execute("UPDATE albums SET sides_state = 'wait' WHERE sides_state = '' AND state = 'done' AND group_mbid <> ''")
+            elif work == "stop":
+                con.execute("UPDATE albums SET sides_state = '' WHERE sides_state = 'wait'")
+            else:
+                for album in con.execute(FOUND).fetchall():
+                    if choice := _sure(album):
+                        sides = dict(choice["order"])
+                        rest = [row["id"] for row in con.execute(
+                            "SELECT id FROM tracks WHERE album_id = ? ORDER BY disc, position, id", (album["id"],))
+                                if row["id"] not in sides]
+                        _set_sides(con, album["id"], [*choice["order"], *((n, "+") for n in rest)])
+            counts = _side_counts(con)
+        wake()
+        return jsonify(counts)
+
+    @app.post("/api/albums/<int:number>/sides/find")
+    def find_sides(number):
+        with db.connect(path) as con:
+            album = find(con, "albums", number)
+            if not db.setting(con, "sides") or album["state"] != "done" or not album["group_mbid"]:
+                raise Bad("このアルバムの面は、自動では探せません。")
+            _set(con, "albums", ("id", number), {"sides_state": "wait"})
+        wake()
+        return jsonify(ok=True)
+
+    @app.put("/api/albums/<int:number>/sides")
+    def set_sides(number):
+        """全曲を、初めて出たときの曲順で受け取る。面をすべて空にすると、情報を消す。"""
+        rows = body().get("tracks")
+        if not isinstance(rows, list) or not all(
+                isinstance(row, list) and len(row) == 2 and type(row[0]) is int and isinstance(row[1], str)
+                and re.fullmatch(r"[A-Z]|[1-9][0-9]?|\+|", row[1]) for row in rows):
+            abort(400)
+        with db.connect(path) as con:
+            find(con, "albums", number)
+            own = [row["id"] for row in con.execute("SELECT id FROM tracks WHERE album_id = ?", (number,))]
+            if sorted(own) != sorted(row[0] for row in rows):
+                raise Bad("曲が変わっています。画面を開き直してください。")
+            _set_sides(con, number, rows)
+        return jsonify(ok=True)
+
     @app.put("/api/albums/<int:number>/cover")
     def set_cover(number):
         data = request.get_data()
@@ -336,6 +423,28 @@ def create_app(path, port, wake=lambda: None, listener=None, quit=lambda: None, 
             find(con, "tracks", number)
             con.execute("DELETE FROM tracks WHERE id = ?", (number,))
         return jsonify(ok=True)
+
+    @app.post("/api/shuffle")
+    def mix():
+        """混ぜた結果を返すだけで、保存はしない。"""
+        data = body()
+        wanted, unit = _tracks(data.get("tracks")), data.get("unit")
+        minutes = _number(data.get("minutes"), "時間", 1, 6000)
+        if unit not in shuffle.UNITS:
+            abort(400)
+        with db.connect(path) as con:
+            tracks = [dict(row) for row in con.execute(
+                "SELECT tracks.id, album_id, tracks.artist, albums.artist AS album_artist, length, tracks.link, side, spot "
+                "FROM tracks JOIN albums ON albums.id = album_id ORDER BY album_id, disc, position, tracks.id")]
+            if not db.setting(con, "sides"):  # オフの間は、面の情報がないものとして扱う
+                for track in tracks:
+                    track.update(side="", spot=None)
+        lp = data.get("lp") is True and unit == "side"
+        found = shuffle.make(tracks, wanted, unit, minutes and minutes * 60, data.get("bonus") is True, lp)
+        if not found:
+            raise Bad("この範囲には、LP の面の情報を入れたアルバムがありません。" if lp else "この範囲には、曲の URL がある曲がありません。")
+        return jsonify(chunks=[{"album": c["album"], "side": c["side"], "tracks": [t["id"] for t in c["tracks"]],
+                                "seconds": shuffle.seconds(c)} for c in found])
 
     @app.post("/api/playlists")
     def add_playlist():

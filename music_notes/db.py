@@ -6,7 +6,7 @@ from contextlib import closing, contextmanager
 from datetime import date
 from pathlib import Path
 
-VERSION = 2
+VERSION = 3
 KEEP_BACKUPS = 7
 SCHEMA = """
 CREATE TABLE albums (
@@ -59,6 +59,16 @@ CREATE TABLE playlist_tracks (
 );
 CREATE INDEX playlist_track ON playlist_tracks(track_id);
 """
+# side は、LP の面（A〜Z）、CD や配信のディスク番号（1〜99）、ボーナス（+）、未設定（空）
+SIDES = """
+ALTER TABLE tracks ADD COLUMN side TEXT NOT NULL DEFAULT '';
+ALTER TABLE tracks ADD COLUMN spot INTEGER;                      -- 初めて出たときの曲順
+ALTER TABLE albums ADD COLUMN sides TEXT NOT NULL DEFAULT '[]';  -- 面の候補（JSON）
+ALTER TABLE albums ADD COLUMN sides_state TEXT NOT NULL DEFAULT '';  -- 空（まだ）→ wait → found か none → done
+CREATE TABLE settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+"""
+# 前の形式 → (移す前に残す控えの名前, 加えるもの)
+CHANGES = {1: ("library-before-playlists.db", PLAYLISTS), 2: ("library-before-sides.db", SIDES)}
 
 
 def default_path():
@@ -81,15 +91,22 @@ def prepare(path):
     with connect(path) as con:
         version = con.execute("PRAGMA user_version").fetchone()[0]
         if version == 0:
-            con.executescript(f"BEGIN; {SCHEMA} {PLAYLISTS} PRAGMA user_version = {VERSION}; COMMIT;")
-        elif version == 1:
+            con.executescript(f"BEGIN; {SCHEMA} {PLAYLISTS} {SIDES} PRAGMA user_version = {VERSION}; COMMIT;")
+        elif version in CHANGES:
             # 形式を変える前のデータを残す。日ごとの控えとは名前が違うので、自動では消えない
             folder = path.parent / "backups"
             folder.mkdir(exist_ok=True)
-            _copy(con, folder / "library-before-playlists.db")
-            con.executescript(f"BEGIN; {PLAYLISTS} PRAGMA user_version = {VERSION}; COMMIT;")
+            _copy(con, folder / CHANGES[version][0])
+            added = " ".join(CHANGES[n][1] for n in range(version, VERSION))
+            con.executescript(f"BEGIN; {added} PRAGMA user_version = {VERSION}; COMMIT;")
         elif version != VERSION:
             raise RuntimeError(f"このデータは別の版のアプリで作られています（形式 {version}）: {path}")
+
+
+def setting(con, name):
+    """チェックの設定。初めはどれもオフ。"""
+    row = con.execute("SELECT value FROM settings WHERE name = ?", (name,)).fetchone()
+    return bool(row) and row["value"] == "1"
 
 
 def _copy(con, target):

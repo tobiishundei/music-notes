@@ -2,6 +2,8 @@
 
 import re
 import unicodedata
+from collections import Counter
+from difflib import SequenceMatcher
 from urllib.parse import quote, urlencode
 
 ROOT = "https://musicbrainz.org/ws/2/"
@@ -136,6 +138,112 @@ def load(get, mbid):
     genres = sorted(group.get("genres") or [], key=lambda g: (-g.get("count", 0), g["name"]))
     return {"title": _text(release.get("title")), "artist": artist, "group_mbid": group.get("id") or "",
             "genres": [g["name"] for g in genres], "tracks": tracks}
+
+
+def _form(medium):
+    name = medium.get("format") or ""
+    if "Vinyl" in name:
+        return "LP"
+    if name.endswith("CD") and "SACD" not in name and "VCD" not in name:
+        return "CD"
+    return "配信" if name == "Digital Media" else ""
+
+
+def _editions(get, group):
+    """アルバムの公式の盤。多いものでも300枚までしか見ない。"""
+    found = []
+    for offset in (0, 100, 200):
+        query = {"fmt": "json", "release-group": group, "inc": "media", "limit": 100, "offset": offset}
+        answer = get(f"{ROOT}release?{urlencode(query)}") or {}
+        found += answer.get("releases", [])
+        if offset + 100 >= answer.get("release-count", 0):
+            break
+    return [r for r in found if r.get("status") in (None, "Official") and _year(r.get("date"))]
+
+
+def _sided(release, form):
+    """[(面, 曲)]。LP の曲番号に面の記号がなければ None。"""
+    found, disc, before = [], 0, set()
+    for medium in release.get("media") or []:
+        if _form(medium) != form:
+            continue
+        disc += 1
+        sides = []
+        for track in medium.get("tracks") or []:
+            match = re.fullmatch(r"([A-Z])[-. ]?[0-9]*[a-z]?", (track.get("number") or "").strip())
+            if form == "LP" and not match:
+                return None
+            sides.append(match[1] if form == "LP" else str(disc))
+        if before & set(sides):  # 2枚目も A面から数えている盤
+            step = ord(max(before)) - ord(min(sides)) + 1
+            sides = [chr(ord(side) + step) for side in sides]
+            if max(sides) > "Z":
+                return None
+        before |= set(sides)
+        found += zip(sides, medium.get("tracks") or [])
+    return found
+
+
+def _alike(one, other):
+    """綴りの少しの違い。Part 1 と Part 2 のような、数字の違いは別の曲。"""
+    return (re.findall(r"\d+", one) == re.findall(r"\d+", other)
+            and SequenceMatcher(None, one, other).ratio() >= .85)
+
+
+def _match(sided, tracks):
+    """元の盤の曲を、持っている曲に1つずつ当てはめる。([(曲の番号, 面)], 見つからない曲名)"""
+    left, names = {t["id"]: t for t in tracks}, [same(plain_title(track.get("title"))) for _, track in sided]
+    found = {}
+    for test in (lambda i, t: t["mbid"] and t["mbid"] == (sided[i][1].get("recording") or {}).get("id"),
+                 lambda i, t: same(plain_title(t["title"])) == names[i],
+                 lambda i, t: _alike(same(plain_title(t["title"])), names[i])):
+        for i in range(len(sided)):
+            if i not in found and (hit := next((n for n, t in left.items() if test(i, t)), None)) is not None:
+                found[i] = hit
+                del left[hit]
+    return ([[found[i], sided[i][0]] for i in range(len(sided)) if i in found],
+            [_text(sided[i][1].get("title")) for i in range(len(sided)) if i not in found])
+
+
+SIDE_TRIES = 5  # 1つの形につき、曲目まで読む盤の数
+
+
+def find_sides(get, group, tracks):
+    """初めて出たときの形の候補。tracks は持っている曲（id, title, mbid）を、今の曲順で渡す。"""
+    editions = _editions(get, group)
+    if not editions:
+        return []
+    first = min(_year(r["date"]) for r in editions)
+    choices = []
+    # CD が主流になる前は LP を先に見せる
+    for form in ("LP", "CD", "配信") if first < 1988 else ("CD", "LP", "配信"):
+        if form == "配信" and choices:
+            break
+        some = []
+        for release in editions:
+            size = sum(m.get("track-count", 0) for m in release.get("media") or [] if _form(m) == form)
+            year = _year(release["date"])
+            # LP の時代のアルバムは、再発の LP も面の手がかりになる。それ以外は、初めの年に出た形だけ
+            if form == "CD" and year < 1982:  # CD がまだない年は、登録の間違い
+                continue
+            if size and (year <= first + 1 or form == "LP" and first < 1983):
+                some.append((year, size, release["date"], release["id"]))
+        # 同じ年の盤では、持っている曲数と同じもの、次に、よくある曲数のもの（限定盤ではないもの）を先に見る
+        common, best = Counter((year, size) for year, size, _, _ in some), None
+        some.sort(key=lambda s: (s[0], s[1] > len(tracks), s[1] != len(tracks), -common[s[:2]], *s[1:]))
+        for year, _, _, mbid in some[:SIDE_TRIES]:
+            sided = _sided(get(f"{ROOT}release/{mbid}?fmt=json&inc=recordings") or {}, form)
+            if not sided:
+                continue
+            order, missing = _match(sided, tracks)
+            score = len(order) - len(missing)
+            if score >= 0 and order and (best is None or score > best[0]):
+                best = score, {"form": form, "year": year, "first": year <= first + 1, "order": order, "missing": missing}
+            if not missing:
+                break
+        if best:
+            choices.append(best[1])
+    return choices
 
 
 def cover_urls(mbid, group_mbid):
