@@ -3,6 +3,8 @@
 import json
 import re
 import sqlite3
+import unicodedata
+from datetime import date
 
 from flask import Flask, Response, abort, jsonify, render_template, request
 
@@ -46,6 +48,23 @@ def _length(value):
     return (int(match[1] or 0) * 3600 + int(match[2]) * 60 + int(match[3]) or None) if match else None
 
 
+def _day(value):
+    """年月日。分からなければ、年だけ、年と月だけでもよい。"""
+    text = unicodedata.normalize("NFKC", _text(value, "知った日"))
+    match = re.fullmatch(r"([0-9]{4})(?:[-/.年]([0-9]{1,2})(?:[-/.月]([0-9]{1,2})日?|月)?|年)?", text)
+    if not text:
+        return ""
+    try:
+        if not match:
+            raise ValueError
+        first = date(int(match[1]), int(match[2] or 1), int(match[3] or 1))
+    except ValueError:
+        raise Bad("知った日は 2026/12/31 の形で入れてください。2026 や 2026/12 でもかまいません。") from None
+    if first > date.today():
+        raise Bad("知った日が、今日より先になっています。")
+    return first.isoformat()[:10 if match[3] else 7 if match[2] else 4]
+
+
 def _track_link(value):
     text = _text(value, "曲の URL")
     found = spotify.track_urls(text)
@@ -65,9 +84,11 @@ TRACK = {
     "position": lambda v: _number(v, "曲番号", 1, 999, True),
     "rating": lambda v: _number(v, "評価", 0, 5, True),
     "length": _length,
+    "met_on": _day,
+    "met_by": lambda v: _text(v, "知ったきっかけ"),
     "link": _track_link,
 }
-SHARED = ("genre", "year", "composer")  # アルバムの全曲へまとめて入れられる項目
+SHARED = ("genre", "year", "composer", "met_on", "met_by")  # アルバムの全曲へまとめて入れられる項目
 
 
 def _set(con, table, where, values):

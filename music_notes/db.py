@@ -6,7 +6,7 @@ from contextlib import closing, contextmanager
 from datetime import date
 from pathlib import Path
 
-VERSION = 3
+VERSION = 4
 KEEP_BACKUPS = 7
 SCHEMA = """
 CREATE TABLE albums (
@@ -67,8 +67,14 @@ ALTER TABLE albums ADD COLUMN sides TEXT NOT NULL DEFAULT '[]';  -- 面の候補
 ALTER TABLE albums ADD COLUMN sides_state TEXT NOT NULL DEFAULT '';  -- 空（まだ）→ wait → found か none → done
 CREATE TABLE settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
+# met_on は、分かるところまで（2026、2026-12、2026-12-31）。met_by は自由な文
+MEETING = """
+ALTER TABLE tracks ADD COLUMN met_on TEXT NOT NULL DEFAULT '';   -- いつ知ったか
+ALTER TABLE tracks ADD COLUMN met_by TEXT NOT NULL DEFAULT '';   -- 何で知ったか
+"""
 # 前の形式 → (移す前に残す控えの名前, 加えるもの)
-CHANGES = {1: ("library-before-playlists.db", PLAYLISTS), 2: ("library-before-sides.db", SIDES)}
+CHANGES = {1: ("library-before-playlists.db", PLAYLISTS), 2: ("library-before-sides.db", SIDES),
+           3: ("library-before-meeting.db", MEETING)}
 
 
 def default_path():
@@ -91,7 +97,7 @@ def prepare(path):
     with connect(path) as con:
         version = con.execute("PRAGMA user_version").fetchone()[0]
         if version == 0:
-            con.executescript(f"BEGIN; {SCHEMA} {PLAYLISTS} {SIDES} PRAGMA user_version = {VERSION}; COMMIT;")
+            con.executescript(f"BEGIN; {SCHEMA} {PLAYLISTS} {SIDES} {MEETING} PRAGMA user_version = {VERSION}; COMMIT;")
         elif version in CHANGES:
             # 形式を変える前のデータを残す。日ごとの控えとは名前が違うので、自動では消えない
             folder = path.parent / "backups"

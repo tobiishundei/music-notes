@@ -39,11 +39,12 @@ const collator = new Intl.Collator("ja", { numeric: true, sensitivity: "base" })
 const fold = (text) => text.normalize("NFKC").toLowerCase();
 const COLUMNS = [
   ["pick", ""], ["cover", ""], ["title", "曲名"], ["artist", "アーティスト"], ["album", "アルバム"], ["number", "番号"],
-  ["year", "年"], ["genre", "ジャンル"], ["length", "長さ"], ["rating", "評価"], ["edit", ""]];
+  ["year", "年"], ["genre", "ジャンル"], ["length", "長さ"], ["met-on", "知った日"], ["met-by", "きっかけ"], ["rating", "評価"], ["edit", ""]];
 const VALUES = {
   title: (t) => t.title, artist: (t) => t.shownArtist, album: (t) => t.album.title,
   number: (t) => t.disc * 1000 + t.position, year: (t) => t.year, genre: (t) => t.genre,
-  length: (t) => t.length, rating: (t) => t.rating || null };
+  length: (t) => t.length, rating: (t) => t.rating || null,
+  "met-on": (t) => t.met_on, "met-by": (t) => t.met_by };
 let sort = { key: "", down: false };
 try { sort = { ...sort, ...JSON.parse(localStorage.getItem("sort")) }; } catch { /* 初回 */ }
 if (!(sort.key in VALUES)) sort = { key: "", down: false };
@@ -55,6 +56,11 @@ function clock(seconds) {
   const minutes = Math.floor(seconds / 60) % 60;
   return hours ? `${hours}:${two(minutes)}:${two(seconds % 60)}` : `${minutes}:${two(seconds % 60)}`;
 }
+
+const day = (text) => (text || "").replaceAll("-", "/");
+// 知った日ときっかけの列は、1曲でも入れてあるときだけ出す
+let showMet = false;
+const hasColumn = (key) => key === "pick" ? picking : key.startsWith("met-") ? showMet : true;
 
 const appLink = (url) => url.replace(/^https:\/\/open\.spotify\.com\/(album|track)\/(\w+)$/, "spotify:$1:$2");
 
@@ -107,6 +113,7 @@ function line(track) {
     cell("album", h("button", { type: "button", className: "plain", textContent: album.title, title: `${album.title} — 編集画面を開く`, onclick: () => openAlbum(album.id) })),
     cell("number", track.discs > 1 ? `${track.disc}-${track.position}` : String(track.position)),
     cell("year", String(track.year ?? "")), cell("genre", track.genre), cell("length", clock(track.length)),
+    showMet && [h("td", { className: "met-on" }, day(track.met_on)), h("td", { className: "met-by", title: track.met_by || "" }, track.met_by)],
     cell("rating", stars(track)),
     cell("edit", h("button", { type: "button", textContent: "編集", ariaLabel: `${track.title} を編集`, onclick: () => openTrack(track.id) })));
 }
@@ -180,6 +187,15 @@ function card(album) {
       ariaLabel: `${album.title} の ${album.count} 曲を表で見る`, onclick: () => { filter.only = album.id; draw(); $("songs").closest("main").scrollTop = 0; } })));
 }
 
+// 1枚のアルバムを曲順で見ているとき、面が変わる所の線に色を付ける
+function markSides(rows, sort) {
+  if (!settings.sides || !filter.only || !["", "number"].includes(sort.key) || sort.down) return;
+  shown.slice(1).forEach((track, i) => {
+    const side = shown[i].side;
+    if (side !== track.side) rows[i].classList.add(side === "+" || track.side === "+" ? "bonus-line" : "side-line");
+  });
+}
+
 function drawShelf() {
   const on = onShelf();
   shelfButton.hidden = !tracks.length || view > 0 || picking;
@@ -214,8 +230,12 @@ function draw() {
       return turn * (typeof x === "number" ? x - y : collator.compare(x, y));
     });
   }
-  $("songs").tBodies[0].replaceChildren(...shown.map(line));
-  $("songs").tHead.rows[0].replaceChildren(...COLUMNS.filter(([key]) => picking || key !== "pick").map(([key, name]) => {
+  showMet = tracks.some((track) => track.met_on || track.met_by);
+  $("songs").classList.toggle("met", showMet);
+  const rows = shown.map(line);
+  markSides(rows, sort);
+  $("songs").tBodies[0].replaceChildren(...rows);
+  $("songs").tHead.rows[0].replaceChildren(...COLUMNS.filter(([key]) => hasColumn(key)).map(([key, name]) => {
     if (key === "pick") return h("th", { className: key, scope: "col" }, h("input", { type: "checkbox", id: "pick-all", ariaLabel: "表示中の曲をすべて選ぶ",
       onclick: (event) => { for (const track of shown) event.target.checked ? picked.add(track.id) : picked.delete(track.id); draw(); } }));
     const on = key === sort.key;
@@ -419,7 +439,7 @@ async function load() {
   tracks = data.tracks.map((track) => {
     const album = albums.get(track.album_id), shownArtist = track.artist || album.artist;
     return { ...track, album, shownArtist, discs: discs.get(track.album_id),
-      text: fold([track.title, shownArtist, album.title, album.artist, track.composer, track.genre, track.year, track.comment].join("\n")) };
+      text: fold([track.title, shownArtist, album.title, album.artist, track.composer, track.genre, track.year, track.comment, day(track.met_on), track.met_by].join("\n")) };
   });
   // 古い画面や、起動し直す前のアプリでは、プレイリストを出さない
   canList = Boolean(data.playlists && $("view"));
@@ -445,6 +465,21 @@ async function refresh() {
 function field(name, label, value, props = {}) {
   const { wide, big, ...rest } = props;
   return h("label", { className: wide ? "wide" : "" }, label, h(big ? "textarea" : "input", { name, value: value ?? "", autocomplete: "off", ...rest }));
+}
+
+// 知った日ときっかけ。きっかけは自由に書けて、前に書いたものも候補に出る。起動し直す前のアプリでは出さない
+const canMeet = () => tracks.length > 0 && "met_on" in tracks[0];
+function metFields(on, by, all = "", mixed = {}) {
+  if (!canMeet()) return [];
+  const date = field("met_on", `知った日${all}`, on, { placeholder: mixed.met_on ? "曲ごとに違います" : "2026/12/31、2026/12、2026" });
+  const today = h("button", { type: "button", textContent: "今日", onclick: () => {
+    const now = new Date();
+    date.querySelector("input").value = [now.getFullYear(), now.getMonth() + 1, now.getDate()].map((n) => String(n).padStart(2, "0")).join("/");
+  } });
+  const known = [...new Set(tracks.map((track) => track.met_by).filter(Boolean))].sort(collator.compare);
+  return [h("div", { className: "dated" }, date, today),
+    field("met_by", `知ったきっかけ${all}`, by, { list: "met-known", placeholder: mixed.met_by ? "曲ごとに違います" : "ラジオ、書籍、カフェの BGM など" }),
+    h("datalist", { id: "met-known" }, known.map((value) => h("option", { value })))];
 }
 
 function show(...content) {
@@ -491,6 +526,7 @@ function openTrack(id) {
     field("genre", "ジャンル", track.genre), field("year", "年", track.year, { inputMode: "numeric" }),
     field("disc", "ディスク番号", track.disc, { inputMode: "numeric" }), field("position", "曲番号", track.position, { inputMode: "numeric" }),
     field("length", "長さ", clock(track.length), { placeholder: "4:05" }), field("link", "Spotify の曲の URL", track.link),
+    metFields(day(track.met_on), track.met_by),
     field("comment", "コメント", track.comment, { wide: true, big: true, rows: 3 })),
   problem,
   h("div", { className: "row" }, h("button", { className: "primary", textContent: "保存" }), closer(),
@@ -575,8 +611,8 @@ function openAlbum(id) {
   }
   const own = tracks.filter((track) => track.album_id === id).sort((a, b) => a.disc - b.disc || a.position - b.position);
   // 全曲で同じ値ならそれを、違えば空欄にして「曲ごとに違う」と示す
-  const shared = Object.fromEntries(["year", "genre", "composer"].map((name) => {
-    const values = new Set(own.map((track) => track[name] ?? ""));
+  const shared = Object.fromEntries(["year", "genre", "composer", ...(canMeet() ? ["met_on", "met_by"] : [])].map((name) => {
+    const values = new Set(own.map((track) => (name === "met_on" ? day(track[name]) : track[name]) ?? ""));
     return [name, values.size > 1 ? { value: "", mixed: true } : { value: String([...values][0] ?? ""), mixed: false }];
   }));
   const problem = note(), linkProblem = note(), addProblem = note();
@@ -591,7 +627,8 @@ function openAlbum(id) {
   }) },
   h("div", { className: "fields" }, field("title", "アルバム名", album.title, { wide: true, required: true }),
     field("artist", "アルバムアーティスト", album.artist, { wide: true }), common("year", "年（全曲）"), common("composer", "作曲者（全曲）"),
-    common("genre", "ジャンル（全曲）"), field("link", "Spotify のアルバムの URL", album.link)),
+    common("genre", "ジャンル（全曲）"), field("link", "Spotify のアルバムの URL", album.link),
+    canMeet() && metFields(shared.met_on.value, shared.met_by.value, "（全曲）", { met_on: shared.met_on.mixed, met_by: shared.met_by.mixed })),
   album.genres.length > 0 && h("div", { className: "row" }, h("span", { className: "soft" }, "候補"), album.genres.slice(0, 9).map((genre) =>
     h("button", { type: "button", textContent: genre, onclick: () => { form.elements.genre.value = genre; } }))),
   problem, h("div", { className: "row" }, h("button", { className: "primary", textContent: "保存" }), closer(), albumRemover(album, problem)));

@@ -463,6 +463,42 @@ def test_old_data_is_kept_when_sides_are_added(tmp_path):
         assert tuple(con.execute("SELECT title, side, spot FROM tracks").fetchone()) == ("Candy", "", None)
 
 
+def test_old_data_is_kept_when_meeting_is_added(tmp_path):
+    path = tmp_path / "library.db"
+    con = sqlite3.connect(path)
+    con.executescript(f"{db.SCHEMA} {db.PLAYLISTS} {db.SIDES} PRAGMA user_version = 3; INSERT INTO albums (title) VALUES ('Candy');"
+                      "INSERT INTO tracks (album_id, position, title, side) VALUES (1, 1, 'Candy', 'A');")
+    con.close()
+    db.prepare(path)
+    assert (tmp_path / "backups" / "library-before-meeting.db").exists()
+    with db.connect(path) as con:
+        assert tuple(con.execute("SELECT title, side, met_on, met_by FROM tracks").fetchone()) == ("Candy", "A", "", "")
+
+
+# いつ、何で知ったか
+
+@pytest.mark.parametrize("given, kept", [
+    ("2024/2/29", "2024-02-29"), ("2024-02-29", "2024-02-29"), ("２０２４年２月９日", "2024-02-09"),
+    ("2024/2", "2024-02"), ("2024年2月", "2024-02"), ("1998", "1998"), ("1998年", "1998"), (" ", "")])
+def test_the_day_can_be_as_exact_as_remembered(client, album, given, kept):
+    assert client.patch("/api/tracks/1", json={"met_on": given, "met_by": " カフェの BGM "}).status_code == 200
+    one = client.get("/api/library").json["tracks"][0]
+    assert (one["met_on"], one["met_by"]) == (kept, "カフェの BGM")
+
+
+@pytest.mark.parametrize("wrong", ["2023/2/29", "2024/13", "昨日", "24/1/1", "2024/1/1/1", "0000", "2999", 2024])
+def test_a_wrong_day_changes_nothing(client, album, wrong):
+    client.patch("/api/tracks/1", json={"met_on": "1998"})
+    assert client.patch("/api/tracks/1", json={"met_on": wrong, "met_by": "x"}).status_code == 400
+    one = client.get("/api/library").json["tracks"][0]
+    assert (one["met_on"], one["met_by"]) == ("1998", "")
+
+
+def test_meeting_can_be_given_to_a_whole_album(client, album):
+    client.patch(f"/api/albums/{album}", json={"met_on": "1998/5", "met_by": "ラジオ"})
+    assert [(t["met_on"], t["met_by"]) for t in client.get("/api/library").json["tracks"]] == [("1998-05", "ラジオ")] * 2
+
+
 # 再生
 
 def test_play_asks_spotify_only_for_songs_with_a_link(client, path, album):
